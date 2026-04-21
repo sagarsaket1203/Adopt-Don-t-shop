@@ -1,0 +1,1343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Little Paws Care — Adopt Don't Shop</title>
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,800;1,600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<!-- EmailJS -->
+<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+<script>emailjs.init("bA2YJ6q1UFHxMmknG");</script>
+
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, collection, doc, setDoc, getDoc, getDocs, addDoc, updateDoc, deleteDoc, query, where, orderBy, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getStorage, ref, uploadBytes, getDownloadURL }
+  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBuZcDU4l6ylZNmlQELZFuMFiudyeI4_6c",
+  authDomain: "little-paws-care.firebaseapp.com",
+  projectId: "little-paws-care",
+  storageBucket: "little-paws-care.firebasestorage.app",
+  messagingSenderId: "391771804",
+  appId: "1:391771804:web:fd96eb71f3544c3e101f59"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const storage = getStorage(app);
+
+// ═══ EMAILJS CONFIG ═══
+const EJ_SERVICE  = "service_rrrg6bs";
+const EJ_TMPL_OWNER   = "template_eyh7wln";  // owner notified of new request
+const EJ_TMPL_ADOPTER = "template_hj5n7si";  // adopter notified of approve/reject
+
+// ═══ GLOBAL STATE ═══
+window._db = db;
+window._auth = auth;
+window._storage = storage;
+window._cu = null;
+window._pets = [];
+window._reqs = [];
+window._uploadedImages = [];
+
+// Traits options
+const traitsOptions = [
+  "Vaccinated", "House-trained", "Neutered", "Friendly", "Playful",
+  "Good with kids", "Good with other pets", "Energetic", "Calm",
+  "Aggressive tendencies", "Recently rescued", "Needs training"
+];
+
+// ═══ AUTH STATE LISTENER ═══
+onAuthStateChanged(auth, async (firebaseUser) => {
+  if (firebaseUser) {
+    const snap = await getDoc(doc(db, "users", firebaseUser.uid));
+    if (snap.exists()) {
+      window._cu = { uid: firebaseUser.uid, ...snap.data() };
+      updateNav();
+      updateHomeStats();
+    }
+  } else {
+    window._cu = null;
+    updateNav();
+  }
+});
+
+// ═══ REGISTER ═══
+window.doRegister = async function() {
+  const first = v("rFirst"), last = v("rLast"), email = v("rEmail"),
+        phone = v("rPhone"), city = v("rCity"), state = v("rState"), 
+        pass = v("rPass"), conf = v("rConf");
+
+  if (!first||!last||!email||!phone||!city||!state||!pass) { 
+    toast("⚠️ Please fill all fields."); 
+    return; 
+  }
+  if (pass !== conf) { 
+    toast("❌ Passwords do not match."); 
+    return; 
+  }
+  if (pass.length < 6) { 
+    toast("❌ Password must be at least 6 characters."); 
+    return; 
+  }
+
+  showLoader("Creating your account...");
+  try {
+    const cred = await createUserWithEmailAndPassword(auth, email, pass);
+    const userData = {
+      first, last, email, phone, city, state,
+      verified: true, isAdmin: false,
+      joined: new Date().toLocaleDateString("en-IN"),
+      createdAt: serverTimestamp()
+    };
+    await setDoc(doc(db, "users", cred.user.uid), userData);
+    window._cu = { uid: cred.user.uid, ...userData };
+    closeAuth();
+    hideLoader();
+    updateNav();
+    toast("🎉 Account created successfully!");
+    if (window._pendingPage) { go(window._pendingPage); window._pendingPage = null; } else go("browse");
+  } catch(e) {
+    hideLoader();
+    toast("❌ " + (e.code === "auth/email-already-in-use" ? "Email already registered." : e.message));
+  }
+};
+
+// ═══ LOGIN ═══
+window.doLogin = async function() {
+  const email = v("lEmail"), pass = v("lPass");
+  if (!email||!pass) { toast("⚠️ Enter email and password."); return; }
+  showLoader("Signing you in...");
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email, pass);
+    const snap = await getDoc(doc(db, "users", cred.user.uid));
+    if (snap.exists()) {
+      window._cu = { uid: cred.user.uid, ...snap.data() };
+      closeAuth();
+      hideLoader();
+      updateNav();
+      toast("👋 Welcome back, " + window._cu.first + "! ✅ Verified");
+      if (window._pendingPage) { go(window._pendingPage); window._pendingPage = null; } else go("browse");
+    }
+  } catch(e) {
+    hideLoader();
+    toast("❌ " + (e.code === "auth/invalid-credential" ? "Invalid email or password." : e.message));
+  }
+};
+
+// ═══ LOGOUT ═══
+window.doLogout = async function() {
+  await signOut(auth);
+  window._cu = null;
+  updateNav();
+  go("home");
+  toast("👋 Signed out successfully.");
+};
+
+// ═══ LOAD PETS ═══
+window.loadPets = async function() {
+  showLoader("Loading pets...");
+  try {
+    const snap = await getDocs(collection(db, "pets"));
+    window._pets = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    hideLoader();
+    filterPets();
+  } catch(e) {
+    hideLoader();
+    toast("❌ Could not load pets: " + e.message);
+  }
+};
+
+// ═══ UPLOAD IMAGES TO FIREBASE STORAGE (with base64 fallback) ═══
+// ═══ UPLOAD IMAGES via Cloudinary (fast, free, direct browser upload) ═══
+const CLOUDINARY_CLOUD = "dclkcnvde";
+const CLOUDINARY_PRESET = "jh4w9g60";
+
+async function uploadToCloudinary(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("upload_preset", CLOUDINARY_PRESET);
+  fd.append("folder", "little-paws");
+
+  const res = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD}/image/upload`, {
+    method: "POST",
+    body: fd
+  });
+
+  if (!res.ok) throw new Error("Cloudinary upload failed: " + res.status);
+  const data = await res.json();
+  // Return optimized URL: auto format + quality, max 900px wide
+  return data.secure_url.replace("/upload/", "/upload/f_auto,q_auto,w_900/");
+}
+
+window.uploadImagesToStorage = async function(files) {
+  if (!files || files.length === 0) return [];
+  if (files.length > 4) { toast("⚠️ Max 4 images allowed."); return []; }
+
+  showLoader(`Uploading ${files.length} photo(s)...`);
+
+  try {
+    // Upload ALL images in parallel — much faster than one by one
+    const urls = await Promise.all(Array.from(files).map(uploadToCloudinary));
+    hideLoader();
+    toast(`✅ ${urls.length} photo(s) uploaded!`);
+    return urls;
+  } catch(e) {
+    hideLoader();
+    // Fallback: use already-loaded base64 previews so listing still works
+    console.warn("Cloudinary failed, using local previews:", e.message);
+    toast("⚠️ Cloud upload failed — using local previews.");
+    return window._uploadedImages ? [...window._uploadedImages] : [];
+  }
+};
+
+// ═══ SUBMIT PET ═══
+window.submitPet = async function() {
+  if (!window._cu) { openAuth("login"); return; }
+  const name = v("pName"), breed = v("pBreed"), city = v("pCity");
+  if (!name||!breed||!city) { toast("⚠️ Please fill Name, Breed and City."); return; }
+
+  showLoader("Submitting pet listing...");
+  try {
+    const ageNum = v("pAgeNum");
+    const ageUnit = v("pAgeUnit");
+    const ageDisplay = ageNum ? `${ageNum} ${ageUnit}` : "Unknown";
+
+    // Get traits from selected buttons
+    const selectedTraits = Array.from(document.querySelectorAll('.traits-btn.selected'))
+      .map(btn => btn.getAttribute('data-trait'));
+
+    // Upload images if any
+    let imageUrls = [];
+    if (window._uploadedImageFiles && window._uploadedImageFiles.length > 0) {
+      imageUrls = await uploadImagesToStorage(window._uploadedImageFiles);
+    }
+
+    // If upload failed but we have base64 previews already loaded, use those
+    if (imageUrls.length === 0 && window._uploadedImages && window._uploadedImages.length > 0) {
+      imageUrls = [...window._uploadedImages];
+    }
+
+    // Block submission if no images at all
+    if (imageUrls.length === 0) {
+      hideLoader();
+      toast("⚠️ Please upload at least one photo of the pet.");
+      return;
+    }
+
+    const petData = {
+      type: v("postType")||"dog", name, breed,
+      age: ageDisplay,
+      gender: v("pGender")||"Male",
+      size: v("pSize")||"medium",
+      color: v("pColor"), city,
+      area: v("pArea"),
+      desc: v("pDesc"),
+      traits: selectedTraits,
+      reason: v("pReason"),
+      posterId: window._cu.uid,
+      posterName: window._cu.first + " " + window._cu.last,
+      posterPhone: window._cu.phone,
+      posterEmail: window._cu.email,
+      images: imageUrls,
+      img: imageUrls[0],
+      urgent: false, adopted: false,
+      createdAt: serverTimestamp()
+    };
+    
+    await addDoc(collection(db, "pets"), petData);
+    hideLoader();
+    toast("✅ " + name + " listed with " + imageUrls.length + " photo(s)!");
+    
+    // Clear form
+    ["pName","pBreed","pAgeNum","pColor","pDesc","pCity","pArea"].forEach(id => { 
+      const el=document.getElementById(id); 
+      if(el) el.value=""; 
+    });
+    
+    // Clear traits selection
+    document.querySelectorAll('.traits-btn').forEach(btn => btn.classList.remove('selected'));
+    document.getElementById("pprevs").innerHTML = "";
+    window._uploadedImageFiles = [];
+    window._uploadedImages = [];
+    
+    setTimeout(() => go("browse"), 1200);
+  } catch(e) {
+    hideLoader();
+    toast("❌ " + e.message);
+  }
+};
+
+// ═══ SUBMIT ADOPTION REQUEST ═══
+window.submitReq = async function(petId) {
+  const msg = v("aMsg");
+  if (!msg) { toast("⚠️ Please describe why you want to adopt."); return; }
+  const pet = window._pets.find(p => p.id === petId);
+  showLoader("Sending request...");
+  try {
+    await addDoc(collection(db, "requests"), {
+      petId, petName: pet.name,
+      userId: window._cu.uid,
+      userName: window._cu.first + " " + window._cu.last,
+      userPhone: window._cu.phone,
+      userEmail: window._cu.email,
+      userCity: window._cu.city,
+      ownerEmail: pet.posterEmail,
+      ownerName: pet.posterName,
+      ownerPhone: pet.posterPhone,
+      home: v("aHm"), exp: v("aEx"), msg,
+      status: "pending",
+      createdAt: serverTimestamp()
+    });
+
+    // 📧 Notify pet owner
+    try {
+      await emailjs.send(EJ_SERVICE, EJ_TMPL_OWNER, {
+        to_email:     pet.posterEmail,
+        owner_name:   pet.posterName,
+        pet_name:     pet.name,
+        adopter_name: window._cu.first + " " + window._cu.last,
+        adopter_city: window._cu.city,
+        adopter_phone: window._cu.phone,
+        adopter_email: window._cu.email,
+        message:      msg
+      });
+    } catch(emailErr) {
+      console.warn("Owner email failed:", emailErr);
+    }
+
+    hideLoader();
+    closeModal();
+    toast("🎉 Request sent! The owner has been notified by email.");
+  } catch(e) {
+    hideLoader();
+    toast("❌ " + e.message);
+  }
+};
+
+// ═══ ADMIN: LOAD ALL DATA ═══
+window.loadAdminData = async function() {
+  showLoader("Loading admin data...");
+  try {
+    const [usSnap, ptSnap, rqSnap] = await Promise.all([
+      getDocs(collection(db, "users")),
+      getDocs(collection(db, "pets")),
+      getDocs(collection(db, "requests"))
+    ]);
+    window._adminUsers = usSnap.docs.map(d => ({ uid: d.id, ...d.data() }));
+    window._adminPets  = ptSnap.docs.map(d => ({ id:  d.id, ...d.data() }));
+    window._adminReqs  = rqSnap.docs.map(d => ({ id:  d.id, ...d.data() }));
+    hideLoader();
+    renderAdminUI();
+  } catch(e) {
+    hideLoader();
+    toast("❌ " + e.message);
+  }
+};
+
+// ═══ ADMIN ACTIONS ═══
+window.verifyUser = async function(uid) {
+  await updateDoc(doc(db, "users", uid), { verified: true });
+  toast("✅ User verified!");
+  loadAdminData();
+};
+window.unverifyUser = async function(uid) {
+  await updateDoc(doc(db, "users", uid), { verified: false });
+  toast("⚠️ Verification revoked.");
+  loadAdminData();
+};
+window.updateReq = async function(id, status) {
+  await updateDoc(doc(db, "requests", id), { status });
+
+  // 📧 Notify adopter
+  try {
+    const req = window._adminReqs.find(r => r.id === id);
+    if (req) {
+      const approved = status === "approved";
+      await emailjs.send(EJ_SERVICE, EJ_TMPL_ADOPTER, {
+        to_email:      req.userEmail,
+        adopter_name:  req.userName,
+        pet_name:      req.petName,
+        status:        approved ? "Approved ✅" : "Rejected ❌",
+        owner_message: approved
+          ? `The owner ${req.ownerName} will contact you soon!\n📱 Phone: ${req.ownerPhone}\n✉️ Email: ${req.ownerEmail}`
+          : "Don't give up — your perfect companion is still out there! Browse more pets on Little Paws Care 🐾"
+      });
+    }
+  } catch(emailErr) {
+    console.warn("Adopter email failed:", emailErr);
+  }
+
+  toast(status === "approved" ? "✅ Request approved! Adopter notified." : "Request rejected. Adopter notified.");
+  loadAdminData();
+};
+window.markAdopted = async function(id) {
+  await updateDoc(doc(db, "pets", id), { adopted: true });
+  toast("🎉 Pet marked as adopted!");
+  loadAdminData();
+};
+
+// ═══ PROFILE DATA ═══
+window.loadProfileData = async function() {
+  if (!window._cu) return;
+  try {
+    const rqSnap = await getDocs(query(collection(db, "requests"), where("userId","==",window._cu.uid)));
+    const ptSnap = await getDocs(query(collection(db, "pets"), where("posterId","==",window._cu.uid)));
+    const myReqs = rqSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const myPets = ptSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+    renderProfileUI(myReqs, myPets);
+  } catch(e) { console.error(e); }
+};
+
+// ═══ HOME STATS ═══
+window.updateHomeStats = async function() {
+  try {
+    const [ptSnap, usSnap] = await Promise.all([
+      getDocs(collection(db, "pets")),
+      getDocs(collection(db, "users"))
+    ]);
+    const avail = ptSnap.docs.filter(d => !d.data().adopted).length;
+    const verif = usSnap.docs.filter(d => d.data().verified).length;
+    const hs1 = document.getElementById("hs1"); if(hs1) hs1.textContent = avail;
+    const hs3 = document.getElementById("hs3"); if(hs3) hs3.textContent = verif;
+  } catch(e) {}
+};
+
+// ═══ MULTIPLE IMAGE UPLOAD ═══
+window.handleMultiplePhotos = function(e) {
+  const files = e.target.files;
+  const maxFiles = 4;
+  const maxSizePerFile = 2 * 1024 * 1024;
+  
+  if (files.length > maxFiles) {
+    toast(`⚠️ You can upload maximum ${maxFiles} images.`);
+    return;
+  }
+
+  let totalSize = 0;
+  const prev = document.getElementById("pprevs");
+  prev.innerHTML = "";
+  window._uploadedImageFiles = [];
+  window._uploadedImages = [];
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    totalSize += file.size;
+
+    if (file.size > maxSizePerFile) {
+      toast(`⚠️ Image ${i + 1} exceeds 2MB limit. Skipping.`);
+      continue;
+    }
+
+    // Store file reference for upload
+    window._uploadedImageFiles.push(file);
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      window._uploadedImages.push(event.target.result);
+      const thumb = document.createElement("img");
+      thumb.src = event.target.result;
+      thumb.className = "pthumb";
+      thumb.style.position = "relative";
+      
+      const removeBtn = document.createElement("button");
+      removeBtn.innerHTML = "✕";
+      removeBtn.type = "button";
+      removeBtn.style.cssText = "position:absolute;top:-8px;right:-8px;width:24px;height:24px;border-radius:50%;background:#E53935;color:#fff;border:none;cursor:pointer;font-weight:700;font-size:.8rem;padding:0;z-index:10";
+      removeBtn.onclick = (e) => {
+        e.preventDefault();
+        const index = window._uploadedImages.indexOf(event.target.result);
+        window._uploadedImages.splice(index, 1);
+        window._uploadedImageFiles.splice(index, 1);
+        thumb.parentElement.remove();
+      };
+
+      const container = document.createElement("div");
+      container.style.position = "relative";
+      container.style.display = "inline-block";
+      container.appendChild(thumb);
+      container.appendChild(removeBtn);
+      prev.appendChild(container);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  if (totalSize > 20 * 1024 * 1024) {
+    toast("⚠️ Total size exceeds 20MB. Please reduce.");
+  } else {
+    toast(`✅ ${files.length} image(s) ready to upload!`);
+  }
+};
+
+// ═══ TRAITS DROPDOWN ═══
+function initTraitsDropdown() {
+  const container = document.getElementById('traitsContainer');
+  if (!container) return;
+  
+  container.innerHTML = '';
+  
+  traitsOptions.forEach(trait => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'traits-btn';
+    btn.textContent = trait;
+    btn.setAttribute('data-trait', trait);
+    
+    btn.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.classList.toggle('selected');
+      updateSelectedTraits();
+    });
+    
+    container.appendChild(btn);
+  });
+}
+
+function updateSelectedTraits() {
+  const selectedButtons = document.querySelectorAll('.traits-btn.selected');
+  const selectedTraits = Array.from(selectedButtons).map(btn => btn.getAttribute('data-trait'));
+  document.getElementById('pTraitsDropdown').value = selectedTraits.join(',');
+}
+
+function v(id) { const el = document.getElementById(id); return el ? el.value.trim() : ""; }
+</script>
+
+<style>
+:root {
+  --navy:#0F2B4C;--blue:#1565C0;--bm:#1976D2;--bl2:#42A5F5;
+  --sky:#E3F2FD;--skd:#BBDEFB;--white:#fff;--off:#F7FAFF;
+  --text:#0D1B2A;--muted:#4A6278;--soft:#7A94A8;
+  --bdr:#C8DCF0;--bdl:#E1EEF9;
+  --green:#2E7D32;--gbg:#E8F5E9;
+  --amber:#F57C00;--abg:#FFF3E0;
+  --red:#C62828;--rbg:#FFEBEE;
+  --teal:#00695C;--tbg:#E0F2F1;
+  --sh1:0 2px 8px rgba(15,43,76,.08);
+  --sh2:0 6px 24px rgba(15,43,76,.12);
+  --sh3:0 16px 48px rgba(15,43,76,.16);
+  --r:16px;--rs:10px;--rp:50px;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:var(--off);color:var(--text);min-height:100vh}
+::-webkit-scrollbar{width:5px}::-webkit-scrollbar-track{background:var(--sky)}::-webkit-scrollbar-thumb{background:var(--bl2);border-radius:3px}
+
+/* LOADER */
+.loader-ov{display:none;position:fixed;inset:0;background:rgba(10,30,55,.5);z-index:2000;align-items:center;justify-content:center;backdrop-filter:blur(4px)}
+.loader-ov.on{display:flex}
+.loader-box{background:#fff;border-radius:16px;padding:28px 36px;text-align:center;box-shadow:var(--sh3)}
+.spinner{width:40px;height:40px;border:4px solid var(--sky);border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite;margin:0 auto 14px}
+@keyframes spin{to{transform:rotate(360deg)}}
+.loader-box p{font-size:.9rem;color:var(--muted);font-weight:500}
+
+/* NAV */
+nav{background:#fff;border-bottom:1px solid var(--bdl);padding:0 2rem;height:66px;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:500;box-shadow:var(--sh1)}
+.logo{display:flex;align-items:center;gap:10px;cursor:pointer}
+.logo-mk{width:40px;height:40px;background:linear-gradient(135deg,var(--blue),var(--bl2));border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:19px;box-shadow:0 4px 12px rgba(21,101,192,.35)}
+.logo-txt{font-family:'Playfair Display',serif;font-size:1.25rem;color:var(--navy);font-weight:800}
+.logo-txt em{color:var(--blue);font-style:normal}
+.nav-mid{display:flex;gap:3px}
+.nav-tab{padding:7px 16px;border-radius:var(--rp);border:none;cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-size:.87rem;font-weight:500;transition:all .2s;color:var(--muted);background:transparent}
+.nav-tab:hover{background:var(--sky);color:var(--blue)}
+.nav-tab.on{background:var(--sky);color:var(--blue);font-weight:600}
+.nav-r{display:flex;align-items:center;gap:8px}
+.btn{padding:9px 20px;border-radius:var(--rp);border:none;cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-weight:600;font-size:.88rem;transition:all .25s;display:inline-flex;align-items:center;gap:6px}
+.btn-p{background:linear-gradient(135deg,var(--blue),var(--bm));color:#fff;box-shadow:0 4px 14px rgba(21,101,192,.35)}
+.btn-p:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(21,101,192,.45)}
+.btn-o{background:#fff;color:var(--blue);border:2px solid var(--bdr)}
+.btn-o:hover{border-color:var(--blue);background:var(--sky)}
+.upill{display:flex;align-items:center;gap:7px;background:var(--sky);border-radius:var(--rp);padding:5px 13px 5px 5px;cursor:pointer}
+.uav{width:28px;height:28px;border-radius:50%;background:var(--blue);color:#fff;display:flex;align-items:center;justify-content:center;font-size:.75rem;font-weight:700}
+.uname{font-size:.83rem;font-weight:600;color:var(--navy)}
+
+/* PAGES */
+.page{display:none}.page.on{display:block;animation:fi .3s ease}
+@keyframes fi{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+
+/* AUTH MODAL */
+.ov{display:none;position:fixed;inset:0;background:rgba(10,30,55,.65);z-index:900;align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(6px)}
+.ov.op{display:flex}
+.abox{background:#fff;border-radius:24px;width:100%;max-width:480px;padding:36px;animation:si .3s ease;box-shadow:var(--sh3);max-height:90vh;overflow-y:auto}
+@keyframes si{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:scale(1)}}
+.alogo{text-align:center;margin-bottom:22px}
+.alogo .mk{width:52px;height:52px;background:linear-gradient(135deg,var(--blue),var(--bl2));border-radius:14px;display:inline-flex;align-items:center;justify-content:center;font-size:26px;margin-bottom:10px;box-shadow:0 6px 20px rgba(21,101,192,.3)}
+.alogo h2{font-family:'Playfair Display',serif;font-size:1.5rem;color:var(--navy)}
+.alogo p{color:var(--muted);font-size:.87rem;margin-top:3px}
+.atabs{display:flex;gap:3px;background:var(--sky);border-radius:var(--rp);padding:4px;margin-bottom:22px}
+.atab{flex:1;text-align:center;padding:9px;border-radius:var(--rp);cursor:pointer;font-size:.88rem;font-weight:600;color:var(--muted);transition:all .2s;border:none;background:transparent;font-family:'Plus Jakarta Sans',sans-serif}
+.atab.on{background:#fff;color:var(--blue);box-shadow:var(--sh1)}
+.apanel{display:none}.apanel.on{display:block}
+.fg{margin-bottom:13px}
+label.fl{display:block;font-size:.79rem;font-weight:700;color:var(--navy);margin-bottom:5px;text-transform:uppercase;letter-spacing:.3px}
+input,textarea,select{width:100%;padding:11px 14px;border:2px solid var(--bdr);border-radius:var(--rs);font-family:'Plus Jakarta Sans',sans-serif;font-size:.9rem;color:var(--text);background:#fff;outline:none;transition:border .2s,box-shadow .2s}
+input:focus,textarea:focus,select:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(21,101,192,.1)}
+input[type="number"]{font-family:monospace}
+.fr{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.inote{font-size:.75rem;color:var(--soft);margin-top:6px;display:block}
+.asub{width:100%;padding:13px;background:linear-gradient(135deg,var(--blue),var(--bm));color:#fff;border:none;border-radius:var(--rs);font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:.97rem;cursor:pointer;transition:all .2s;margin-top:6px;box-shadow:0 4px 14px rgba(21,101,192,.3)}
+.asub:hover{transform:translateY(-1px);box-shadow:0 8px 22px rgba(21,101,192,.4)}
+.vnotice{background:var(--sky);border:1px solid var(--bdr);border-radius:var(--rs);padding:13px 15px;margin-top:14px;font-size:.82rem;color:var(--muted);display:flex;gap:9px;align-items:flex-start}
+.divider{display:flex;align-items:center;gap:10px;color:var(--soft);font-size:.8rem;margin:14px 0}
+.divider::before,.divider::after{content:'';flex:1;height:1px;background:var(--bdr)}
+
+/* HERO */
+.hero{background:linear-gradient(155deg,var(--navy) 0%,#1A3A6E 50%,#1565C0 100%);padding:88px 2rem 76px;text-align:center;position:relative;overflow:hidden}
+.hero::before{content:'';position:absolute;top:-120px;right:-120px;width:480px;height:480px;background:radial-gradient(circle,rgba(66,165,245,.15) 0%,transparent 65%);border-radius:50%}
+.hbadge{display:inline-flex;align-items:center;gap:7px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:rgba(255,255,255,.9);padding:6px 17px;border-radius:var(--rp);font-size:.79rem;font-weight:600;letter-spacing:.4px;margin-bottom:22px;backdrop-filter:blur(10px)}
+.hero h1{font-family:'Playfair Display',serif;font-size:clamp(2.3rem,5.5vw,4rem);color:#fff;line-height:1.15;margin-bottom:18px}
+.hero h1 em{color:var(--bl2);font-style:italic}
+.hero p{font-size:1.05rem;color:rgba(255,255,255,.7);max-width:520px;margin:0 auto 36px;line-height:1.75}
+.hbtns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.hbp{background:#fff;color:var(--blue);font-weight:700;padding:13px 30px;border-radius:var(--rp);border:none;cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-size:.96rem;transition:all .2s;display:inline-flex;align-items:center;gap:7px;box-shadow:0 8px 30px rgba(0,0,0,.25)}
+.hbp:hover{transform:translateY(-2px);box-shadow:0 12px 38px rgba(0,0,0,.3)}
+.hbo{background:rgba(255,255,255,.1);color:#fff;font-weight:600;padding:13px 30px;border-radius:var(--rp);border:2px solid rgba(255,255,255,.3);cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-size:.96rem;transition:all .2s;backdrop-filter:blur(10px);display:inline-flex;align-items:center;gap:7px}
+.hbo:hover{background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.5)}
+.hstats{display:flex;justify-content:center;gap:56px;margin-top:60px;padding-top:44px;border-top:1px solid rgba(255,255,255,.15);flex-wrap:wrap}
+.hstat .n{font-family:'Playfair Display',serif;font-size:2.3rem;color:#fff;font-weight:800}
+.hstat .l{color:rgba(255,255,255,.6);font-size:.8rem;margin-top:2px}
+
+/* HOW IT WORKS */
+.how{padding:72px 2rem;max-width:1100px;margin:0 auto}
+.st{text-align:center;font-family:'Playfair Display',serif;font-size:1.85rem;color:var(--navy);margin-bottom:6px}
+.ss{text-align:center;color:var(--muted);margin-bottom:44px;font-size:.93rem}
+.sgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:20px}
+.sc{background:#fff;border-radius:var(--r);padding:26px 22px;border:1px solid var(--bdl);text-align:center;box-shadow:var(--sh1);transition:all .3s}
+.sc:hover{transform:translateY(-4px);box-shadow:var(--sh2)}
+.sico{width:52px;height:52px;border-radius:14px;background:var(--sky);display:inline-flex;align-items:center;justify-content:center;font-size:24px;margin-bottom:14px}
+.snum{font-size:.72rem;font-weight:700;color:var(--blue);text-transform:uppercase;letter-spacing:.8px;margin-bottom:5px}
+.sc h3{font-family:'Playfair Display',serif;font-size:1.05rem;color:var(--navy);margin-bottom:7px}
+.sc p{font-size:.83rem;color:var(--muted);line-height:1.6}
+
+/* BROWSE */
+.bwrap{max-width:1200px;margin:0 auto;padding:36px 2rem 80px}
+.btop{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:24px;flex-wrap:wrap;gap:14px}
+.btop h2{font-family:'Playfair Display',serif;font-size:1.8rem;color:var(--navy)}
+.btop p{color:var(--muted);font-size:.88rem}
+.fbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid var(--bdl);border-radius:var(--r);padding:14px 18px;margin-bottom:20px;box-shadow:var(--sh1)}
+.sf{flex:1;min-width:190px;padding:9px 14px 9px 38px;border:2px solid var(--bdr);border-radius:var(--rp);font-family:'Plus Jakarta Sans',sans-serif;font-size:.88rem;outline:none;transition:border .2s;background:var(--off)}
+.sf:focus{border-color:var(--blue);background:#fff}
+.sw{position:relative;flex:1}.sw::before{content:'🔍';position:absolute;left:13px;top:50%;transform:translateY(-50%);font-size:12px;z-index:1}
+.cg{display:flex;gap:6px;flex-wrap:wrap}
+.chip{padding:6px 14px;border-radius:var(--rp);border:2px solid var(--bdr);background:#fff;color:var(--muted);cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-size:.81rem;font-weight:600;transition:all .2s}
+.chip:hover{border-color:var(--blue);color:var(--blue)}
+.chip.on{background:var(--blue);border-color:var(--blue);color:#fff}
+
+/* PET GRID */
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(285px,1fr));gap:20px}
+.pcard{background:#fff;border-radius:var(--r);overflow:hidden;border:1px solid var(--bdl);box-shadow:var(--sh1);cursor:pointer;transition:all .3s;animation:cu .4s ease both}
+@keyframes cu{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:translateY(0)}}
+.pcard:hover{transform:translateY(-6px);box-shadow:var(--sh3);border-color:var(--bl2)}
+.cimg{height:210px;overflow:hidden;position:relative;background:var(--sky)}
+.cimg img{width:100%;height:100%;object-fit:cover;transition:transform .4s}
+.pcard:hover .cimg img{transform:scale(1.07)}
+.tbadge{position:absolute;top:11px;left:11px;background:rgba(255,255,255,.93);border-radius:var(--rp);padding:4px 11px;font-size:.75rem;font-weight:700;backdrop-filter:blur(6px)}
+.vbadge{position:absolute;top:11px;right:11px;background:var(--green);color:#fff;border-radius:var(--rp);padding:4px 9px;font-size:.71rem;font-weight:700}
+.ubadge{position:absolute;bottom:11px;left:11px;background:#E53935;color:#fff;border-radius:var(--rp);padding:4px 9px;font-size:.7rem;font-weight:700}
+.cbody{padding:16px 18px 18px}
+.ch{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:5px}
+.cname{font-family:'Playfair Display',serif;font-size:1.28rem;color:var(--navy)}
+.cage{font-size:.78rem;background:var(--sky);color:var(--blue);padding:3px 9px;border-radius:var(--rp);font-weight:600}
+.cbreed{font-size:.84rem;color:var(--muted);margin-bottom:10px}
+.cchips{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:11px}
+.cc{font-size:.73rem;padding:3px 8px;border-radius:var(--rp);background:var(--sky);color:var(--blue);font-weight:600}
+.cloc{display:flex;align-items:center;gap:4px;font-size:.81rem;color:var(--soft);margin-bottom:14px}
+.cfoot{display:flex;gap:7px}
+.cabt{flex:1;padding:10px;background:linear-gradient(135deg,var(--blue),var(--bm));color:#fff;border:none;border-radius:var(--rs);cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:.86rem;transition:all .2s}
+.cabt:hover{opacity:.9;transform:translateY(-1px)}
+
+/* MODAL */
+.mov{display:none;position:fixed;inset:0;background:rgba(10,30,55,.6);z-index:700;align-items:center;justify-content:center;padding:20px;backdrop-filter:blur(6px)}
+.mov.op{display:flex}
+.mbox{background:#fff;border-radius:24px;max-width:670px;width:100%;max-height:92vh;overflow-y:auto;animation:si .3s ease;box-shadow:var(--sh3)}
+.mimg{width:100%;height:295px;object-fit:cover;border-radius:24px 24px 0 0;background:var(--sky)}
+.mc{padding:28px}
+.mh{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px}
+.mn{font-family:'Playfair Display',serif;font-size:1.9rem;color:var(--navy)}
+.mbr{color:var(--muted);font-size:.9rem;margin-top:3px}
+.cx{width:34px;height:34px;border-radius:50%;border:none;background:var(--sky);cursor:pointer;font-size:.95rem;display:flex;align-items:center;justify-content:center;transition:background .2s;flex-shrink:0}
+.cx:hover{background:var(--skd)}
+.mmeta{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}
+.mp{display:flex;align-items:center;gap:5px;background:var(--sky);color:var(--navy);padding:6px 13px;border-radius:var(--rp);font-size:.82rem;font-weight:600}
+.mdesc{color:var(--muted);line-height:1.8;margin-bottom:20px;font-size:.92rem}
+.ib{background:var(--off);border:1px solid var(--bdl);border-radius:var(--rs);padding:16px 18px;margin-bottom:18px}
+.ib h4{font-family:'Playfair Display',serif;font-size:1rem;color:var(--navy);margin-bottom:10px}
+.ir{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:.86rem;margin-bottom:5px}
+.pv{display:inline-flex;align-items:center;gap:4px;background:var(--gbg);color:var(--green);padding:2px 9px;border-radius:var(--rp);font-size:.75rem;font-weight:700;margin-left:7px}
+.asec{border-top:2px dashed var(--bdr);padding-top:22px}
+.asec h4{font-family:'Playfair Display',serif;font-size:1.25rem;color:var(--navy);margin-bottom:5px}
+.asec>p{color:var(--muted);font-size:.85rem;margin-bottom:18px}
+.subbt{width:100%;padding:13px;background:linear-gradient(135deg,var(--blue),var(--bm));color:#fff;border:none;border-radius:var(--rs);cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:.97rem;transition:all .2s;box-shadow:0 4px 14px rgba(21,101,192,.3)}
+.subbt:hover{transform:translateY(-1px);box-shadow:0 8px 22px rgba(21,101,192,.4)}
+.lp{background:var(--sky);border-radius:var(--rs);padding:18px;text-align:center}
+.lp p{color:var(--muted);font-size:.88rem;margin-bottom:12px}
+
+/* POST */
+.pwrap{max-width:740px;margin:0 auto;padding:44px 2rem 80px}
+.pwrap h2{font-family:'Playfair Display',serif;font-size:1.9rem;color:var(--navy);margin-bottom:5px}
+.pwrap>p{color:var(--muted);margin-bottom:32px}
+.pcard{background:#fff;border-radius:20px;padding:32px;border:1px solid var(--bdl);box-shadow:var(--sh1)}
+.sdiv{font-family:'Playfair Display',serif;font-size:1.08rem;color:var(--navy);padding-bottom:12px;margin-bottom:18px;margin-top:6px;border-bottom:2px solid var(--bdl);display:flex;align-items:center;gap:9px}
+.pdrop{border:2px dashed var(--bdr);border-radius:var(--r);padding:44px 22px;text-align:center;cursor:pointer;transition:all .25s;background:var(--sky);margin-bottom:14px}
+.pdrop:hover{border-color:var(--blue);background:#EAF4FE}
+.pdrop .di{font-size:2.8rem;margin-bottom:10px}
+.pdrop h4{color:var(--navy);font-size:.97rem;margin-bottom:3px}
+.pdrop p{color:var(--soft);font-size:.83rem}
+.pdrop p em{color:var(--blue);font-style:normal;font-weight:600}
+#photoInput{display:none}
+.pprevs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.pthumb{width:86px;height:86px;border-radius:var(--rs);object-fit:cover;border:2px solid var(--bdr)}
+.togrow{display:flex;gap:9px}
+.togo{flex:1;padding:12px;border-radius:var(--rs);border:2px solid var(--bdr);background:#fff;cursor:pointer;text-align:center;font-family:'Plus Jakarta Sans',sans-serif;font-weight:600;font-size:.93rem;color:var(--muted);transition:all .2s}
+.togo.s{background:var(--blue);border-color:var(--blue);color:#fff}
+
+/* AGE INPUT WITH UNITS */
+.age-group{display:flex;gap:10px;align-items:flex-start}
+.age-group input{flex:0 0 100px}
+.age-group select{flex:1}
+
+/* TRAITS DROPDOWN */
+.traits-container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  background: var(--sky);
+  padding: 14px;
+  border-radius: var(--rs);
+  border: 1px solid var(--bdr);
+}
+
+.traits-btn {
+  padding: 8px 14px;
+  border-radius: var(--rp);
+  border: 2px solid var(--bdr);
+  background: #fff;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: .82rem;
+  font-weight: 600;
+  transition: all .25s ease;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.traits-btn:hover {
+  border-color: var(--blue);
+  color: var(--blue);
+  background: var(--sky);
+  transform: translateY(-1px);
+}
+
+.traits-btn.selected {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(21, 101, 192, 0.3);
+}
+
+.traits-btn.selected:hover {
+  background: #1250a8;
+  border-color: #1250a8;
+}
+
+/* ADMIN */
+.awrap{max-width:1200px;margin:0 auto;padding:38px 2rem 80px}
+.ahdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:28px;flex-wrap:wrap;gap:14px}
+.ahdr h2{font-family:'Playfair Display',serif;font-size:1.9rem;color:var(--navy)}
+.srow{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:32px}
+.sc2{background:#fff;border-radius:var(--r);padding:20px 22px;border:1px solid var(--bdl);box-shadow:var(--sh1)}
+.sc2 .n{font-family:'Playfair Display',serif;font-size:2.1rem;font-weight:800;color:var(--blue)}
+.sc2 .l{font-size:.8rem;color:var(--muted);margin-top:2px}
+.sc2.ac{background:linear-gradient(135deg,var(--blue),var(--bm))}
+.sc2.ac .n{color:#fff}.sc2.ac .l{color:rgba(255,255,255,.72)}
+.astt{font-family:'Playfair Display',serif;font-size:1.3rem;color:var(--navy);margin-bottom:14px}
+.tc{background:#fff;border-radius:var(--r);border:1px solid var(--bdl);box-shadow:var(--sh1);overflow:hidden;margin-bottom:32px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:600px}
+th{padding:12px 15px;text-align:left;font-size:.78rem;font-weight:700;color:var(--muted);background:var(--off);text-transform:uppercase;letter-spacing:.4px;white-space:nowrap}
+td{padding:12px 15px;border-top:1px solid var(--bdl);font-size:.86rem;vertical-align:middle}
+tr:hover td{background:var(--off)}
+.pill{display:inline-flex;align-items:center;gap:4px;padding:3px 10px;border-radius:var(--rp);font-size:.74rem;font-weight:700}
+.pp{background:var(--abg);color:var(--amber)}
+.pa{background:var(--gbg);color:var(--green)}
+.pr{background:var(--rbg);color:var(--red)}
+.pt2{background:var(--tbg);color:var(--teal)}
+.puv{background:var(--rbg);color:var(--red)}
+.pv2{background:var(--gbg);color:var(--green)}
+.ab{padding:5px 11px;border-radius:6px;border:none;cursor:pointer;font-size:.77rem;font-weight:700;transition:all .2s;font-family:'Plus Jakarta Sans',sans-serif;white-space:nowrap}
+.aap{background:var(--gbg);color:var(--green)}.aap:hover{background:var(--green);color:#fff}
+.arj{background:var(--rbg);color:var(--red)}.arj:hover{background:var(--red);color:#fff}
+.avr{background:var(--sky);color:var(--blue)}.avr:hover{background:var(--blue);color:#fff}
+.avi{background:var(--off);color:var(--muted)}.avi:hover{background:var(--bdr)}
+.ag{display:flex;gap:4px;flex-wrap:wrap}
+
+/* PROFILE */
+.prwrap{max-width:780px;margin:0 auto;padding:44px 2rem 80px}
+.prhero{background:linear-gradient(135deg,var(--navy),var(--blue));border-radius:20px;padding:32px;color:#fff;display:flex;align-items:center;gap:22px;margin-bottom:24px;box-shadow:var(--sh2);flex-wrap:wrap}
+.prav{width:76px;height:76px;background:rgba(255,255,255,.2);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:1.8rem;font-weight:700;color:#fff;border:3px solid rgba(255,255,255,.4);flex-shrink:0}
+.prname{font-family:'Playfair Display',serif;font-size:1.75rem}
+.premail{opacity:.73;font-size:.88rem;margin-top:3px}
+.prcard{background:#fff;border-radius:var(--r);padding:26px;border:1px solid var(--bdl);box-shadow:var(--sh1);margin-bottom:18px}
+.prcard h3{font-family:'Playfair Display',serif;font-size:1.15rem;color:var(--navy);margin-bottom:14px}
+.prow{padding:11px;border:1px solid var(--bdl);border-radius:var(--rs);margin-bottom:9px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+
+/* TOAST */
+.toast{position:fixed;bottom:26px;right:26px;background:var(--navy);color:#fff;padding:13px 20px;border-radius:var(--r);font-size:.88rem;font-weight:500;box-shadow:var(--sh3);transform:translateY(80px);opacity:0;transition:all .35s;z-index:1000;max-width:330px}
+.toast.show{transform:translateY(0);opacity:1}
+
+/* EMPTY */
+.empty{text-align:center;padding:76px 20px;grid-column:1/-1}
+.empty .ei{font-size:3.2rem;margin-bottom:12px}
+.empty h3{font-family:'Playfair Display',serif;font-size:1.35rem;color:var(--navy);margin-bottom:5px}
+.empty p{color:var(--muted)}
+
+footer{background:var(--navy);color:rgba(255,255,255,.62);text-align:center;padding:28px 20px;font-size:.86rem}
+footer strong{color:var(--bl2)}
+
+@media(max-width:640px){.fr{grid-template-columns:1fr}nav .nav-mid{display:none}.hero h1{font-size:2rem}.hstats{gap:22px}.pcard{padding:20px}.mc{padding:18px}nav{padding:0 1rem}.age-group{flex-direction:column}}
+</style>
+</head>
+<body>
+
+<!-- LOADER -->
+<div class="loader-ov" id="loaderOv">
+  <div class="loader-box">
+    <div class="spinner"></div>
+    <p id="loaderMsg">Loading...</p>
+  </div>
+</div>
+
+<!-- NAV -->
+<nav>
+  <div class="logo" onclick="go('home')">
+    <div class="logo-mk">��</div>
+    <div class="logo-txt">Little <em>Paws</em> Care</div>
+  </div>
+  <div class="nav-mid">
+    <button class="nav-tab" id="nt-browse" onclick="need('browse')">Browse Pets</button>
+    <button class="nav-tab" id="nt-post" onclick="need('post')">List a Pet</button>
+    <button class="nav-tab" id="nt-admin" style="display:none" onclick="need('admin')">Admin 🔒</button>
+  </div>
+  <div class="nav-r" id="navR">
+    <button class="btn btn-o" onclick="openAuth('login')">Sign In</button>
+    <button class="btn btn-p" onclick="openAuth('register')">Join Free 🐾</button>
+  </div>
+</nav>
+
+<!-- AUTH MODAL -->
+<div class="ov" id="authOv">
+  <div class="abox">
+    <div class="alogo">
+      <div class="mk">🐾</div>
+      <h2>Little Paws Care</h2>
+      <p>Verified community for pet adoption</p>
+    </div>
+    <div class="atabs">
+      <button class="atab on" id="atl" onclick="swAuth('login')">Sign In</button>
+      <button class="atab" id="atr" onclick="swAuth('register')">Create Account</button>
+    </div>
+
+    <!-- LOGIN -->
+    <div class="apanel on" id="apl">
+      <div class="fg"><label class="fl">Email Address</label><input type="email" id="lEmail" placeholder="your@email.com"></div>
+      <div class="fg"><label class="fl">Password</label><input type="password" id="lPass" placeholder="••••••••" onkeydown="if(event.key==='Enter')doLogin()"></div>
+      <button class="asub" onclick="doLogin()">Sign In →</button>
+      <div class="divider">or</div>
+      <p style="text-align:center;font-size:.85rem;color:var(--muted)">Don't have an account? <a href="#" onclick="swAuth('register')" style="color:var(--blue);font-weight:600">Create one free</a></p>
+    </div>
+
+    <!-- REGISTER -->
+    <div class="apanel" id="apr">
+      <div class="fr">
+        <div class="fg"><label class="fl">First Name</label><input type="text" id="rFirst" placeholder="Rahul"></div>
+        <div class="fg"><label class="fl">Last Name</label><input type="text" id="rLast" placeholder="Sharma"></div>
+      </div>
+      <div class="fg"><label class="fl">Email Address</label><input type="email" id="rEmail" placeholder="your@email.com"></div>
+      <div class="fg"><label class="fl">Phone / WhatsApp</label><input type="tel" id="rPhone" placeholder="+91 98765 43210"><div class="inote">For adoption updates</div></div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Your City</label><input type="text" id="rCity" placeholder="Cuttack, Delhi, Mumbai..."></div>
+        <div class="fg"><label class="fl">Your State</label><input type="text" id="rState" placeholder="Odisha, Delhi, Maharashtra..."></div>
+      </div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Password</label><input type="password" id="rPass" placeholder="Min 6 characters"></div>
+        <div class="fg"><label class="fl">Confirm Password</label><input type="password" id="rConf" placeholder="Repeat"></div>
+      </div>
+      <button class="asub" onclick="doRegister()">Create Account →</button>
+      <div class="vnotice"><span>✅</span><span>Sign up is free and easy. Your account will be verified instantly.</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- HOME -->
+<div id="page-home" class="page on">
+  <section class="hero">
+    <div class="hbadge">🏡 Adopt Don't Shop · India's Verified Pet Adoption Platform</div>
+    <h1>Find Your Perfect<br><em>Furry Companion</em></h1>
+    <p>A trusted, verified community connecting loving homes with dogs and cats. Every adoption is a life saved — and every adopter is verified.</p>
+    <div class="hbtns">
+      <button class="hbp" onclick="need('browse')">🐾 Browse Pets for Adoption</button>
+      <button class="hbo" onclick="openAuth('register')">📋 Join & List a Pet</button>
+    </div>
+    <div class="hstats">
+      <div class="hstat"><div class="n" id="hs1">—</div><div class="l">Pets Available</div></div>
+      <div class="hstat"><div class="n">💙</div><div class="l">Happy Adoptions</div></div>
+      <div class="hstat"><div class="n" id="hs3">—</div><div class="l">Verified Members</div></div>
+      <div class="hstat"><div class="n">🏙️</div><div class="l">10+ Cities</div></div>
+    </div>
+  </section>
+  <div class="how">
+    <div class="st">How Little Paws Care Works</div>
+    <div class="ss">Safe, transparent, and verified at every step</div>
+    <div class="sgrid">
+      <div class="sc"><div class="sico">📝</div><div class="snum">Step 01</div><h3>Register & Create Account</h3><p>Create an account with your name, email, and location.</p></div>
+      <div class="sc"><div class="sico">🔍</div><div class="snum">Step 02</div><h3>Browse Pets</h3><p>Explore verified listings with full pet profiles — photos, age, breed, personality, location.</p></div>
+      <div class="sc"><div class="sico">💌</div><div class="snum">Step 03</div><h3>Send Request</h3><p>Only verified users can submit adoption requests — your identity is already confirmed.</p></div>
+      <div class="sc"><div class="sico">🤝</div><div class="snum">Step 04</div><h3>Meet & Adopt</h3><p>Our team reviews & approves requests. We connect you with the lister to arrange a meeting!</p></div>
+    </div>
+  </div>
+</div>
+
+<!-- BROWSE -->
+<div id="page-browse" class="page">
+  <div class="bwrap">
+    <div class="btop">
+      <div><h2>Browse Pets 🐾</h2><p>All pets listed by ✅ verified members · ready for adoption</p></div>
+      <button class="btn btn-p" onclick="need('post')">+ List a Pet</button>
+    </div>
+    <div class="fbar">
+      <div class="sw"><input class="sf" type="text" id="sq" placeholder="Search name, breed, city..." oninput="filterPets()"></div>
+      <div class="cg" id="tcg">
+        <button class="chip on" onclick="setChip('type','all',this,'tcg')">All</button>
+        <button class="chip" onclick="setChip('type','dog',this,'tcg')">🐶 Dogs</button>
+        <button class="chip" onclick="setChip('type','cat',this,'tcg')">🐱 Cats</button>
+      </div>
+      <div class="cg" id="scg">
+        <button class="chip on" onclick="setChip('size','all',this,'scg')">Any Size</button>
+        <button class="chip" onclick="setChip('size','small',this,'scg')">Small</button>
+        <button class="chip" onclick="setChip('size','medium',this,'scg')">Medium</button>
+        <button class="chip" onclick="setChip('size','large',this,'scg')">Large</button>
+      </div>
+    </div>
+    <div class="pgrid" id="pgrid"></div>
+  </div>
+</div>
+
+<!-- POST PET -->
+<div id="page-post" class="page">
+  <div class="pwrap">
+    <h2>List a Pet for Adoption 🐾</h2>
+    <p>Help a furry friend find their forever family. Clear photos and detailed descriptions get 3× more responses!</p>
+    <div class="pcard">
+      <div class="sdiv">📷 Photos (up to 4)</div>
+      <div class="pdrop" onclick="document.getElementById('photoInput').click()">
+        <div class="di">📸</div><h4>Upload Pet Photos</h4><p>Click to browse · <em>JPG, PNG (max 2MB each)</em></p>
+      </div>
+      <input type="file" id="photoInput" accept="image/*" multiple onchange="handleMultiplePhotos(event)">
+      <div class="pprevs" id="pprevs"></div>
+
+      <div class="sdiv">🐾 About the Pet</div>
+      <div class="fg"><label class="fl">Pet Type</label>
+        <div class="togrow">
+          <button class="togo s" onclick="ptog(this,'postType','dog')">🐶 Dog</button>
+          <button class="togo" onclick="ptog(this,'postType','cat')">🐱 Cat</button>
+          <button class="togo" onclick="ptog(this,'postType','other')">🐰 Other</button>
+        </div>
+        <input type="hidden" id="postType" value="dog">
+      </div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Pet's Name *</label><input type="text" id="pName" placeholder="Bruno, Coco..."></div>
+        <div class="fg"><label class="fl">Breed *</label><input type="text" id="pBreed" placeholder="Labrador, Pariah..."></div>
+      </div>
+      <div class="fg"><label class="fl">Age *</label>
+        <div class="age-group">
+          <input type="number" id="pAgeNum" placeholder="Enter number" min="0" max="50">
+          <select id="pAgeUnit">
+            <option value="months">Months</option>
+            <option value="years">Years</option>
+            <option value="days">Days</option>
+          </select>
+        </div>
+      </div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Gender</label><select id="pGender"><option>Male</option><option>Female</option></select></div>
+        <div class="fg"><label class="fl">Size</label><select id="pSize"><option value="small">Small</option><option value="medium" selected>Medium</option><option value="large">Large</option></select></div>
+      </div>
+      <div class="fg"><label class="fl">Color / Coat</label><input type="text" id="pColor" placeholder="Golden, Black & White..."></div>
+      <div class="fg"><label class="fl">Description *</label><textarea id="pDesc" rows="4" placeholder="Personality, health, vaccinations, temperament..."></textarea></div>
+      
+      <div class="fg">
+        <label class="fl">Key Traits (Select Multiple)</label>
+        <div class="traits-container" id="traitsContainer"></div>
+        <input type="hidden" id="pTraitsDropdown" value="">
+        <span class="inote">✅ Click traits to add them to your listing</span>
+      </div>
+
+      <div class="fg"><label class="fl">Reason for Rehoming</label>
+        <select id="pReason"><option>Family moving / relocation</option><option>Rescued stray</option><option>Allergies in family</option><option>No longer able to care</option><option>Other</option></select>
+      </div>
+
+      <div class="sdiv">📍 Location</div>
+      <div class="fr">
+        <div class="fg"><label class="fl">City *</label><input type="text" id="pCity" placeholder="Cuttack, Delhi..."></div>
+        <div class="fg"><label class="fl">Area / Locality</label><input type="text" id="pArea" placeholder="Kankarbagh, Bandra..."></div>
+      </div>
+
+      <div class="sdiv">📞 Your Contact</div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Your Name</label><input type="text" id="pPN" readonly style="background:var(--off)"></div>
+        <div class="fg"><label class="fl">Phone</label><input type="text" id="pPh" readonly style="background:var(--off)"></div>
+      </div>
+      <div class="fg"><label class="fl">Email</label><input type="email" id="pPe" readonly style="background:var(--off)"></div>
+
+      <div id="pwall" style="display:none;margin-top:16px">
+        <div class="lp"><p>🔒 Please sign in to list a pet for adoption.</p><button class="btn btn-p" onclick="openAuth('login')">Sign In</button></div>
+      </div>
+      <button class="subbt" id="psbtn" onclick="submitPet()" style="margin-top:16px;width:100%;padding:14px;background:linear-gradient(135deg,var(--blue),var(--bm));color:#fff;border:none;border-radius:var(--rs);font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:1rem;cursor:pointer">🐾 Submit Listing</button>
+    </div>
+  </div>
+</div>
+
+<!-- ADMIN -->
+<div id="page-admin" class="page">
+  <div class="awrap">
+    <div class="ahdr"><h2>Admin Dashboard 🔒</h2><span style="color:var(--muted);font-size:.86rem">Little Paws Care — Live Data from Firebase</span></div>
+    <div class="srow" id="asr"></div>
+    <div class="astt">👥 User Accounts</div>
+    <div class="tc"><table><thead><tr><th>Name</th><th>Email</th><th>City</th><th>Phone</th><th>Joined</th><th>Status</th><th>Actions</th></tr></thead><tbody id="utb"></tbody></table></div>
+    <div class="astt">💌 Adoption Requests</div>
+    <div class="tc"><table><thead><tr><th>Pet</th><th>Applicant</th><th>Phone</th><th>City</th><th>Message</th><th>Status</th><th>Actions</th></tr></thead><tbody id="rtb"></tbody></table></div>
+    <div class="astt">🐾 All Pets</div>
+    <div class="tc"><table><thead><tr><th>Name</th><th>Type</th><th>Breed</th><th>Age</th><th>City</th><th>Listed By</th><th>Status</th><th>Actions</th></tr></thead><tbody id="ptb"></tbody></table></div>
+  </div>
+</div>
+
+<!-- PROFILE -->
+<div id="page-profile" class="page">
+  <div class="prwrap">
+    <div class="prhero" id="prh"></div>
+    <div class="prcard"><h3>📋 My Adoption Requests</h3><div id="mrq"><p style="color:var(--muted);font-size:.9rem">Loading...</p></div></div>
+    <div class="prcard"><h3>🐾 Pets I've Listed</h3><div id="mpt"><p style="color:var(--muted);font-size:.9rem">Loading...</p></div></div>
+    <button class="btn btn-o" onclick="doLogout()" style="margin-top:6px">🚪 Sign Out</button>
+  </div>
+</div>
+
+<!-- PET MODAL -->
+<div class="mov" id="pmov"><div class="mbox" id="mbi"></div></div>
+
+<!-- TOAST -->
+<div class="toast" id="tst"></div>
+
+<footer>Made with 💙 by <strong>Little Paws Care</strong> · NGO · Cuttack, Odisha · Data powered by Firebase 🔥<br><span style="font-size:.8rem;margin-top:3px;display:block">Every adoption saves a life 🐾</span></footer>
+
+<script>
+// ══ FILTERS ══
+window._af = { type:'all', size:'all' };
+
+function setChip(key, val, btn, grp) {
+  window._af[key] = val;
+  document.getElementById(grp).querySelectorAll('.chip').forEach(c => c.classList.remove('on'));
+  btn.classList.add('on');
+  filterPets();
+}
+
+function filterPets() {
+  const q = (document.getElementById('sq').value || '').toLowerCase();
+  const list = (window._pets || []).filter(p => {
+    if (p.adopted) return false;
+    if (window._af.type !== 'all' && p.type !== window._af.type) return false;
+    if (window._af.size !== 'all' && p.size !== window._af.size) return false;
+    if (q && !p.name.toLowerCase().includes(q) && !(p.breed||'').toLowerCase().includes(q) && !(p.city||'').toLowerCase().includes(q)) return false;
+    return true;
+  });
+  renderGrid(list);
+}
+
+function renderGrid(list) {
+  const g = document.getElementById('pgrid');
+  if (!list.length) {
+    g.innerHTML = `<div class="empty"><div class="ei">🐾</div><h3>No pets found</h3><p>Try adjusting your filters or check back soon!</p></div>`;
+    return;
+  }
+  g.innerHTML = list.map((p, i) => `
+    <div class="pcard" style="animation-delay:${i*.06}s" onclick="openModal('${p.id}')">
+      <div class="cimg">
+        <img src="${p.img}" alt="${p.name}" loading="lazy" onerror="this.src='https://images.unsplash.com/photo-1587300003388-59208cc962cb?w=700&q=80'">
+        <span class="tbadge">${p.type==='dog'?'🐶 Dog':p.type==='cat'?'🐱 Cat':'🐰 Pet'}</span>
+        ${p.urgent?'<span class="ubadge">⚡ Urgent</span>':''}
+      </div>
+      <div class="cbody">
+        <div class="ch"><span class="cname">${p.name}</span><span class="cage">${p.age}</span></div>
+        <div class="cbreed">${p.breed||''} · ${p.gender||''} · ${cap(p.size||'')}</div>
+        <div class="cchips">${(p.traits||[]).slice(0,3).map(t=>`<span class="cc">${t}</span>`).join('')}</div>
+        <div class="cloc">📍 ${p.area?p.area+', ':''}${p.city||''}</div>
+        <div class="cfoot"><button class="cabt">💙 I Want to Adopt</button></div>
+      </div>
+    </div>`).join('');
+}
+
+// ══ MODAL ══
+function openModal(id) {
+  const p = (window._pets || []).find(x => x.id === id);
+  if (!p) return;
+  const cu = window._cu;
+  let af2 = '';
+  if (cu) {
+    af2 = `<div class="asec">
+      <h4>💙 Send Adoption Request</h4>
+      <p>Tell us about yourself and your home. We'll review and connect you within 24 hours.</p>
+      <div class="fr">
+        <div class="fg"><label class="fl">Your Name</label><input type="text" id="aN" value="${cu.first} ${cu.last}" readonly style="background:var(--off)"></div>
+        <div class="fg"><label class="fl">Phone</label><input type="text" id="aPh" value="${cu.phone}" readonly style="background:var(--off)"></div>
+      </div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Your City</label><input type="text" id="aCt" value="${cu.city}" readonly style="background:var(--off)"></div>
+        <div class="fg"><label class="fl">Home Type</label><select id="aHm"><option>Apartment with balcony</option><option>Independent house</option><option>Small apartment</option><option>House with yard</option></select></div>
+      </div>
+      <div class="fg"><label class="fl">Pet Experience</label><select id="aEx"><option>First-time pet owner</option><option>Owned pets before</option><option>Currently have other pets</option></select></div>
+      <div class="fg"><label class="fl">Why adopt ${p.name}? *</label><textarea id="aMsg" rows="4" placeholder="Your lifestyle, family setup, daily routine..."></textarea></div>
+      <button class="subbt" onclick="submitReq('${p.id}')">💙 Send Adoption Request</button>
+    </div>`;
+  } else {
+    af2 = `<div class="lp"><p>🔒 Sign in to send an adoption request. We verify all adopters to ensure every pet goes to a safe home.</p><button class="btn btn-p" onclick="closeModal();openAuth('login')">Sign In</button></div>`;
+  }
+
+  document.getElementById('mbi').innerHTML = `
+    <img class="mimg" src="${p.img}" alt="${p.name}" onerror="this.src='https://images.unsplash.com/photo-1587300003388-59208cc962cb?w=700&q=80'">
+    <div class="mc">
+      <div class="mh">
+        <div><div class="mn">${p.name}</div><div class="mbr">${p.breed||''}</div></div>
+        <button class="cx" onclick="closeModal()">✕</button>
+      </div>
+      <div class="mmeta">
+        <span class="mp">📅 ${p.age}</span>
+        <span class="mp">${(p.gender||'')}</span>
+        <span class="mp">📏 ${cap(p.size||'')}</span>
+        <span class="mp">🎨 ${p.color||''}</span>
+        <span class="mp">📍 ${p.area?p.area+', ':''}${p.city||''}</span>
+        ${p.urgent?'<span class="mp" style="background:var(--rbg);color:var(--red)">⚡ Urgent</span>':''}
+      </div>
+      <p class="mdesc">${p.desc||''}</p>
+      <div class="cchips" style="margin-bottom:18px">${(p.traits||[]).map(t=>`<span class="cc">✓ ${t}</span>`).join('')}</div>
+      <div class="ib">
+        <h4>📞 Listed By</h4>
+        <div class="ir">👤 <strong>${p.posterName||''}</strong></div>
+        <div class="ir">📱 ${p.posterPhone||''}</div>
+        <div class="ir">✉️ ${p.posterEmail||''}</div>
+        <div class="ir">📌 ${p.reason||''}</div>
+      </div>
+      ${af2}
+    </div>`;
+  document.getElementById('pmov').classList.add('op');
+}
+
+function closeModal() { document.getElementById('pmov').classList.remove('op'); }
+document.getElementById('pmov').addEventListener('click', function(e) { if(e.target===this) closeModal(); });
+
+// ══ AUTH ══
+function openAuth(tab) { document.getElementById('authOv').classList.add('op'); swAuth(tab); }
+function closeAuth() { document.getElementById('authOv').classList.remove('op'); }
+document.getElementById('authOv').addEventListener('click', function(e) { if(e.target===this) closeAuth(); });
+function swAuth(t) {
+  ['atl','atr'].forEach(id => document.getElementById(id).classList.remove('on'));
+  ['apl','apr'].forEach(id => document.getElementById(id).classList.remove('on'));
+  if(t==='login'){document.getElementById('atl').classList.add('on');document.getElementById('apl').classList.add('on');}
+  else{document.getElementById('atr').classList.add('on');document.getElementById('apr').classList.add('on');}
+}
+
+// ══ NAV ══
+function updateNav() {
+  const cu = window._cu;
+  const nr = document.getElementById('navR');
+  if (cu) {
+    nr.innerHTML = `<div class="upill" onclick="go('profile')"><div class="uav">${cu.first[0]}${cu.last[0]}</div><span class="uname">${cu.first}</span><span style="font-size:.72rem;color:var(--green)">✅</span></div>`;
+    document.getElementById('nt-admin').style.display = cu.isAdmin ? 'inline-flex' : 'none';
+  } else {
+    nr.innerHTML = `<button class="btn btn-o" onclick="openAuth('login')">Sign In</button><button class="btn btn-p" onclick="openAuth('register')">Join Free 🐾</button>`;
+    document.getElementById('nt-admin').style.display = 'none';
+  }
+}
+
+// ══ PAGES ══
+function go(p) {
+  document.querySelectorAll('.page').forEach(x => x.classList.remove('on'));
+  document.getElementById('page-' + p).classList.add('on');
+  document.querySelectorAll('.nav-tab').forEach(x => x.classList.remove('on'));
+  const nt = document.getElementById('nt-' + p); if(nt) nt.classList.add('on');
+  if (p === 'browse') loadPets();
+  if (p === 'home') updateHomeStats();
+  if (p === 'admin') loadAdminData();
+  if (p === 'profile') { renderProfileHero(); loadProfileData(); }
+  if (p === 'post') { fillPost(); initTraitsDropdown(); }
+  window.scrollTo(0, 0);
+}
+
+function need(page) {
+  if (!window._cu) { window._pendingPage = page; openAuth('login'); return; }
+  go(page);
+}
+
+// ══ POST FORM ══
+function fillPost() {
+  const cu = window._cu;
+  if (cu) {
+    document.getElementById('pPN').value = cu.first + ' ' + cu.last;
+    document.getElementById('pPh').value = cu.phone;
+    document.getElementById('pPe').value = cu.email;
+    document.getElementById('pwall').style.display = 'none';
+    document.getElementById('psbtn').style.display = 'block';
+  } else {
+    document.getElementById('pwall').style.display = 'block';
+    document.getElementById('psbtn').style.display = 'none';
+  }
+}
+
+// ══ TRAITS DROPDOWN ══
+function initTraitsDropdown() {
+  const container = document.getElementById('traitsContainer');
+  if (!container) return;
+  
+  container.innerHTML = '';
+  
+  traitsOptions.forEach(trait => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'traits-btn';
+    btn.textContent = trait;
+    btn.setAttribute('data-trait', trait);
+    
+    btn.addEventListener('click', function(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.classList.toggle('selected');
+      updateSelectedTraits();
+    });
+    
+    container.appendChild(btn);
+  });
+}
+
+function updateSelectedTraits() {
+  const selectedButtons = document.querySelectorAll('.traits-btn.selected');
+  const selectedTraits = Array.from(selectedButtons).map(btn => btn.getAttribute('data-trait'));
+  document.getElementById('pTraitsDropdown').value = selectedTraits.join(',');
+}
+
+function ptog(btn, fid, val) {
+  btn.closest('.togrow').querySelectorAll('.togo').forEach(b => b.classList.remove('s'));
+  btn.classList.add('s');
+  document.getElementById(fid).value = val;
+}
+
+// ══ ADMIN UI ══
+function renderAdminUI() {
+  const users = window._adminUsers || [];
+  const allPets = window._adminPets || [];
+  const allReqs = window._adminReqs || [];
+
+  const tot = allPets.length;
+  const ad = allPets.filter(p => p.adopted).length;
+  const pr = allReqs.filter(r => r.status === 'pending').length;
+
+  document.getElementById('asr').innerHTML = `
+    <div class="sc2 ac"><div class="n">${tot}</div><div class="l">Pets Listed</div></div>
+    <div class="sc2"><div class="n">${ad}</div><div class="l">Adopted</div></div>
+    <div class="sc2"><div class="n">${pr}</div><div class="l">Pending Requests</div></div>
+    <div class="sc2"><div class="n">${users.length}</div><div class="l">Users</div></div>`;
+
+  document.getElementById('utb').innerHTML = users.filter(u => !u.isAdmin).map(u => `
+    <tr>
+      <td><strong>${u.first} ${u.last}</strong></td>
+      <td>${u.email}</td><td>${u.city||''}</td>
+      <td>${u.phone||''}</td>
+      <td>${u.joined||''}</td>
+      <td><span class="pill pv2">✅ Verified</span></td>
+      <td>-</td>
+    </tr>`).join('') || `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px">No users yet.</td></tr>`;
+
+  document.getElementById('rtb').innerHTML = allReqs.length ? allReqs.map(r => `
+    <tr>
+      <td><strong>${r.petName||''}</strong></td>
+      <td>${r.userName||''}</td><td>${r.userPhone||''}</td><td>${r.userCity||''}</td>
+      <td style="max-width:170px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${r.msg||''}">${r.msg||''}</td>
+      <td><span class="pill ${r.status==='pending'?'pp':r.status==='approved'?'pa':'pr'}">${cap(r.status||'')}</span></td>
+      <td><div class="ag">
+        ${r.status==='pending'?`<button class="ab aap" onclick="updateReq('${r.id}','approved')">✓</button><button class="ab arj" onclick="updateReq('${r.id}','rejected')">✗</button>`:'<span style="color:var(--soft);font-size:.8rem">Done</span>'}
+      </div></td>
+    </tr>`).join('') : `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:26px">No requests yet.</td></tr>`;
+
+  document.getElementById('ptb').innerHTML = allPets.map(p => `
+    <tr>
+      <td><strong>${p.name}</strong></td>
+      <td>${p.type==='dog'?'🐶':'🐱'} ${cap(p.type||'')}</td>
+      <td>${p.breed||''}</td><td>${p.age||''}</td><td>${p.city||''}</td>
+      <td>${p.posterName||''}</td>
+      <td><span class="pill ${p.adopted?'pt2':'pa'}">${p.adopted?'Adopted':'Available'}</span></td>
+      <td><div class="ag">
+        <button class="ab avi" onclick="openModal('${p.id}')">View</button>
+        ${!p.adopted?`<button class="ab aap" onclick="markAdopted('${p.id}')">Mark Adopted</button>`:''}
+      </div></td>
+    </tr>`).join('');
+}
+
+// ══ PROFILE ══
+function renderProfileHero() {
+  const cu = window._cu; if(!cu) return;
+  document.getElementById('prh').innerHTML = `
+    <div class="prav">${cu.first[0]}${cu.last[0]}</div>
+    <div>
+      <div class="prname">${cu.first} ${cu.last}</div>
+      <div class="premail">${cu.email} · ${cu.city||''}</div>
+      <div style="margin-top:9px"><span class="pill pv2">✅ Account Verified</span></div>
+    </div>`;
+}
+
+function renderProfileUI(myReqs, myPets) {
+  document.getElementById('mrq').innerHTML = myReqs.length
+    ? myReqs.map(r=>`<div class="prow"><span><strong>${r.petName||''}</strong></span><span class="pill ${r.status==='pending'?'pp':r.status==='approved'?'pa':'pr'}">${cap(r.status||'')}</span></div>`).join('')
+    : `<p style="color:var(--muted);font-size:.88rem">No requests yet. <a href="#" onclick="go('browse')" style="color:var(--blue)">Browse pets</a> to get started!</p>`;
+  document.getElementById('mpt').innerHTML = myPets.length
+    ? myPets.map(p=>`
+      <div class="prow">
+        <span><strong>${p.name}</strong> · ${p.breed||''} · ${p.city||''}</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="pill ${p.adopted?'pt2':'pa'}">${p.adopted?'Adopted':'Available'}</span>
+          ${!p.adopted ? `<button onclick="deletePet('${p.id}','${p.name}')" style="padding:4px 11px;border-radius:6px;border:none;background:var(--rbg);color:var(--red);font-size:.76rem;font-weight:700;cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif" onmouseover="this.style.background='var(--red)';this.style.color='#fff'" onmouseout="this.style.background='var(--rbg)';this.style.color='var(--red)'">🗑️ Delete</button>` : ''}
+        </div>
+      </div>`).join('')
+    : `<p style="color:var(--muted);font-size:.88rem">No pets listed yet. <a href="#" onclick="need('post')" style="color:var(--blue)">List a pet.</a></p>`;
+}
+
+// ══ DELETE PET ══
+window.deletePet = async function(petId, petName) {
+  if (!confirm(`Are you sure you want to delete "${petName}"?\nThis cannot be undone.`)) return;
+  showLoader("Deleting listing...");
+  try {
+    await deleteDoc(doc(db, "pets", petId));
+    hideLoader();
+    toast(`🗑️ "${petName}" listing deleted.`);
+    loadProfileData();
+  } catch(e) {
+    hideLoader();
+    toast("❌ Could not delete: " + e.message);
+  }
+};
+
+
+function showLoader(msg) { document.getElementById('loaderMsg').textContent = msg||'Loading...'; document.getElementById('loaderOv').classList.add('on'); }
+function hideLoader() { document.getElementById('loaderOv').classList.remove('on'); }
+
+// ══ TOAST ══
+function toast(m) { const t=document.getElementById('tst'); t.textContent=m; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),3800); }
+
+// ══ UTILS ══
+function cap(s) { return s ? s[0].toUpperCase()+s.slice(1) : ''; }
+</script>
+</body>
+</html>
